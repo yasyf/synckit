@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/yasyf/synckit/presence"
@@ -133,8 +134,8 @@ func TestNoPhoneAnswerIsUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decide: %v", err)
 	}
-	if d.Verdict != VerdictUnavailable || d.Attestation != nil {
-		t.Fatalf("Decide = %+v, want unavailable with no attestation", d)
+	if d.Verdict != VerdictUnavailable || d.Attestation != nil || !strings.HasSuffix(d.Why, "; no phone approved consent: no answer") {
+		t.Fatalf("Decide = %+v, want unavailable with no attestation, naming the silent phone", d)
 	}
 }
 
