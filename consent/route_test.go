@@ -154,16 +154,21 @@ func TestRouteEndpointMismatchFailsClosed(t *testing.T) {
 }
 
 // TestRouteNoLiveApproverFailsClosed proves a mesh with no live peer fails
-// closed with *AuthRequired and never dials a relay leg.
+// closed with *AuthRequired naming each peer and why it was skipped, and never
+// dials a relay leg.
 func TestRouteNoLiveApproverFailsClosed(t *testing.T) {
-	peer := "you@desktop"
-	runner := &approverMesh{presence: map[string]string{peer: deadPresence}}
+	locked, wedged := "you@desktop", "you@laptop"
+	runner := &approverMesh{presence: map[string]string{locked: deadPresence}, wedgedProbe: wedged}
 	r := pinnedRouter(runner, "n")
+	r.ProbeTimeout = 25 * time.Millisecond
 
-	_, err := r.Route(context.Background(), []string{peer}, "ep", testAttempt)
+	_, err := r.Route(context.Background(), []string{locked, wedged}, "ep", testAttempt)
 	var authErr *AuthRequired
 	if !errors.As(err, &authErr) {
 		t.Fatalf("no live peer = %v, want *AuthRequired", err)
+	}
+	if want := "no peer could approve consent: you@desktop locked; you@laptop unreachable"; authErr.Msg != want {
+		t.Fatalf("no live peer = %q, want %q", authErr.Msg, want)
 	}
 	if asked := runner.relayTargets(); len(asked) != 0 {
 		t.Fatalf("relay dials = %v, want none", asked)
@@ -562,47 +567,47 @@ func TestNewNonceShape(t *testing.T) {
 	}
 }
 
-// TestLiveExcludesScreenSharedPeer proves Live treats a screen-shared peer as
-// not live — its Touch ID prompt could be tapped by the remote viewer — while
-// an on-console, unlocked, un-shared peer is live.
-func TestLiveExcludesScreenSharedPeer(t *testing.T) {
+// TestAbsenceExcludesScreenSharedPeer proves Absence names why a peer cannot
+// approve — a screen-shared one's Touch ID prompt could be tapped by the remote
+// viewer — and answers "" for an on-console, unlocked, un-shared peer.
+func TestAbsenceExcludesScreenSharedPeer(t *testing.T) {
 	peer := "you@desktop"
 	tests := []struct {
 		name     string
 		presence string
-		want     bool
+		want     string
 	}{
 		{
 			name:     "on-console unlocked un-shared is live",
 			presence: `{"on_console":true,"locked":false,"console_user":"peer","screen_shared":false}`,
-			want:     true,
+			want:     "",
 		},
 		{
 			name:     "screen-shared peer is not live",
 			presence: `{"on_console":true,"locked":false,"console_user":"peer","screen_shared":true}`,
-			want:     false,
+			want:     "screen-shared",
 		},
 		{
 			name:     "locked peer is not live",
 			presence: `{"on_console":true,"locked":true,"console_user":"peer","screen_shared":false}`,
-			want:     false,
+			want:     "locked",
 		},
 		{
 			name:     "off-console peer is not live",
 			presence: `{"on_console":false,"locked":false,"console_user":"","screen_shared":false}`,
-			want:     false,
+			want:     "off console",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := &approverMesh{presence: map[string]string{peer: tc.presence}}
 			r := NewRouter(runner, PresenceCommand)
-			got, err := r.Live(context.Background(), peer)
+			got, err := r.Absence(context.Background(), peer)
 			if err != nil {
-				t.Fatalf("Live: %v", err)
+				t.Fatalf("Absence: %v", err)
 			}
 			if got != tc.want {
-				t.Fatalf("Live = %v, want %v", got, tc.want)
+				t.Fatalf("Absence = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -617,22 +622,19 @@ func (blockingRunner) Run(ctx context.Context, _, _ string, _ []byte) (string, e
 	return "", ctx.Err()
 }
 
-// TestLiveBoundedByProbeTimeout proves the liveness probe carries its own
+// TestAbsenceBoundedByProbeTimeout proves the liveness probe carries its own
 // short bound: a wedged peer fails the probe in ProbeTimeout instead of
 // riding a consent flight's whole window.
-func TestLiveBoundedByProbeTimeout(t *testing.T) {
+func TestAbsenceBoundedByProbeTimeout(t *testing.T) {
 	r := NewRouter(blockingRunner{}, PresenceCommand)
 	r.ProbeTimeout = 25 * time.Millisecond
 
 	start := time.Now()
-	live, err := r.Live(context.Background(), "wedged@desktop")
+	_, err := r.Absence(context.Background(), "wedged@desktop")
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("Live took %v; ProbeTimeout must bound the probe near %v", elapsed, r.ProbeTimeout)
-	}
-	if live {
-		t.Fatalf("a wedged peer must not read as live")
+		t.Fatalf("Absence took %v; ProbeTimeout must bound the probe near %v", elapsed, r.ProbeTimeout)
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Live = %v, want the probe deadline", err)
+		t.Fatalf("Absence = %v, want the probe deadline", err)
 	}
 }

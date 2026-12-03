@@ -112,7 +112,7 @@ func registerConsent(d *rpc.Dispatcher, runner hostregistry.Commander) {
 // "sid:"+PeerSID, never client-supplied):
 //
 //	params  {client, reason, subject, argv?, nonce?, ttl_ms?, local_only?, approvers?, phones?}
-//	result  {verdict, approved_by, routed, cached, granted_until?, attestation?}
+//	result  {verdict, approved_by, why?, routed, cached, granted_until?, attestation?}
 //
 // verdict ∈ approved|denied|unavailable; a fatal local prompt is an RPC error
 // ({ok:false}), never a routable unavailable. argv/nonce/attestation are the

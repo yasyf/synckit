@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -115,6 +116,7 @@ type Prompter interface {
 type Decision struct {
 	Verdict      Verdict
 	ApprovedBy   string
+	Why          string
 	Routed       bool
 	Cached       bool
 	GrantedUntil time.Time
@@ -211,7 +213,7 @@ func (e *Engine) Decide(ctx context.Context, req Request) (Decision, error) {
 		}
 	}
 	if req.LocalOnly {
-		return Decision{Verdict: VerdictUnavailable}, nil
+		return Decision{Verdict: VerdictUnavailable, Why: "this host cannot prompt and the request is pinned here"}, nil
 	}
 	return e.route(ctx, req)
 }
@@ -318,14 +320,17 @@ func (e *Engine) route(ctx context.Context, req Request) (Decision, error) {
 		return RelayCommand, stdin, nil
 	})
 	if Classify(err) == VerdictUnavailable && req.attests() && e.Phones != nil {
-		reply, err = e.askPhones(ctx, req, self)
+		macs := err
+		if reply, err = e.askPhones(ctx, req, self); Classify(err) == VerdictUnavailable {
+			err = &AuthRequired{Msg: macs.Error() + "; " + err.Error()}
+		}
 	}
 	if err != nil {
 		switch Classify(err) {
 		case VerdictDenied:
 			return Decision{Verdict: VerdictDenied, Routed: true}, nil
 		case VerdictUnavailable:
-			return Decision{Verdict: VerdictUnavailable, Routed: true}, nil
+			return Decision{Verdict: VerdictUnavailable, Why: err.Error(), Routed: true}, nil
 		case VerdictOK, VerdictFatal:
 			return Decision{}, err
 		}
@@ -344,9 +349,11 @@ func (e *Engine) route(ctx context.Context, req Request) (Decision, error) {
 // signature binds the requester's own nonce, so the reply needs no echo
 // binding beyond the transport's own checks.
 func (e *Engine) askPhones(ctx context.Context, req Request, self string) (*Reply, error) {
+	skipped := make([]string, 0, len(req.Phones))
 	for _, phone := range req.Phones {
 		reply, err := e.Phones.Ask(ctx, phone, PhoneAsk{Origin: self, Argv: req.Argv, Nonce: req.Nonce})
 		if Classify(err) == VerdictUnavailable {
+			skipped = append(skipped, err.Error())
 			continue
 		}
 		if err != nil {
@@ -356,5 +363,8 @@ func (e *Engine) askPhones(ctx context.Context, req Request, self string) (*Repl
 		reply.SignedBy = phone.Name
 		return reply, nil
 	}
-	return nil, &AuthRequired{Msg: "no mac or phone approved consent"}
+	if len(skipped) == 0 {
+		return nil, &AuthRequired{Msg: "no phone to ask"}
+	}
+	return nil, &AuthRequired{Msg: "no phone approved consent: " + strings.Join(skipped, "; ")}
 }

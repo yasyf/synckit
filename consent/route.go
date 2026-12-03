@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/yasyf/synckit/hostregistry"
@@ -79,30 +80,36 @@ func NewRouter(runner Runner, probeCmd string) *Router {
 // Route walks candidates in order and returns the first bound approval, or
 // *AuthRequired once they are exhausted. A candidate that is not live, whose
 // probe trips ProbeRoutesAround, whose relay leg timed out, or that answers
-// unavailable is skipped; any other failure is fatal.
+// unavailable is skipped; any other failure is fatal. The *AuthRequired names
+// each skipped peer and why, such as "unreachable" or "locked".
 //
 // A denial (*Denied) is terminal. Each attempt mints its own nonce, and an
 // approval that fails to echo it and the endpoint is *BindingMismatch.
 func (r *Router) Route(ctx context.Context, candidates []string, endpoint string, attempt Attempt) (*Reply, error) {
-	var lastErr error
+	if len(candidates) == 0 {
+		return nil, &AuthRequired{Msg: "no peer to route consent to"}
+	}
+	skipped := make([]string, 0, len(candidates))
 	for _, peer := range candidates {
-		live, err := r.Live(ctx, peer)
+		absence, err := r.Absence(ctx, peer)
 		if err != nil && !ProbeRoutesAround(err) {
 			return nil, err
 		}
-		if err != nil || !live {
+		if err != nil {
+			skipped = append(skipped, peer+" unreachable")
+			continue
+		}
+		if absence != "" {
+			skipped = append(skipped, peer+" "+absence)
 			continue
 		}
 		reply, next, err := r.relay(ctx, peer, endpoint, attempt)
 		if !next {
 			return reply, err
 		}
-		lastErr = err
+		skipped = append(skipped, err.Error())
 	}
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, &AuthRequired{Msg: "no peer has a live session to approve consent"}
+	return nil, &AuthRequired{Msg: "no peer could approve consent: " + strings.Join(skipped, "; ")}
 }
 
 // relay runs one routed-consent attempt against peer, minting a fresh nonce
@@ -149,22 +156,31 @@ func (r *Router) relay(ctx context.Context, peer, endpoint string, attempt Attem
 	return &rep, false, nil
 }
 
-// Live reports whether peer has a live, unlocked, un-shared console session,
-// read over ssh via ProbeCmd under ProbeTimeout. A screen-shared peer is not a
-// valid approver — its Touch ID prompt may be tapped by the remote viewer
-// rather than the physically-present human — so it is skipped.
-func (r *Router) Live(ctx context.Context, peer string) (bool, error) {
+// Absence reports why peer cannot approve — "off console", "locked" or
+// "screen-shared" — or "" when it has a live, unlocked, un-shared console
+// session, read over ssh via ProbeCmd under ProbeTimeout. A screen-shared peer
+// is not a valid approver — its Touch ID prompt may be tapped by the remote
+// viewer rather than the physically-present human — so it is skipped.
+func (r *Router) Absence(ctx context.Context, peer string) (string, error) {
 	pctx, cancel := context.WithTimeout(ctx, r.ProbeTimeout)
 	defer cancel()
 	out, err := r.Runner.Run(pctx, peer, r.ProbeCmd, nil)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	var snap presence.SessionSnapshot
 	if err := json.Unmarshal([]byte(out), &snap); err != nil {
-		return false, fmt.Errorf("parse presence from %s: %w", peer, err)
+		return "", fmt.Errorf("parse presence from %s: %w", peer, err)
 	}
-	return snap.OnConsole && !snap.Locked && !snap.ScreenShared, nil
+	switch {
+	case !snap.OnConsole:
+		return "off console", nil
+	case snap.Locked:
+		return "locked", nil
+	case snap.ScreenShared:
+		return "screen-shared", nil
+	}
+	return "", nil
 }
 
 // routesAround reports whether a relay-leg failure moves to the next candidate:

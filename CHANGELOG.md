@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An `unavailable` `consent.request` answer carries `why`, naming each peer
+  the routed walk skipped and the reason, such as
+  `no peer could approve consent: yasyf@forge unreachable; yasyf@home locked`.
+  Before, an unreachable peer and a locked one gave the same bare
+  `unavailable`, so a consumer could not tell a tailnet outage from nobody at
+  the Mac.
 - A phone approver for attesting consent. `consent.request` takes optional
   `phones` (`[{name, node_id, push_token, transport_key}]`); once no Mac
   approves, synckitd parks the request under a random id, sends a

@@ -94,6 +94,9 @@ func (e *Engine) handleRequest(ctx context.Context, params map[string]any) (any,
 		"routed":      d.Routed,
 		"cached":      d.Cached,
 	}
+	if d.Why != "" {
+		result["why"] = d.Why
+	}
 	if !d.GrantedUntil.IsZero() {
 		result["granted_until"] = d.GrantedUntil.Format(time.RFC3339)
 	}

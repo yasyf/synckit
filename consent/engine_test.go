@@ -417,7 +417,7 @@ func TestDecideRoutedDenialIsDenied(t *testing.T) {
 }
 
 // TestDecideRouteExhaustedIsUnavailable proves a walk that binds no approval
-// answers unavailable.
+// answers unavailable and says why each peer could not approve.
 func TestDecideRouteExhaustedIsUnavailable(t *testing.T) {
 	runner := &approverMesh{presence: map[string]string{"you@desktop": deadPresence}}
 	e := newTestEngine(t, &fakePrompter{}, staticProbe(presence.SessionSnapshot{}), runner, "you@desktop")
@@ -426,8 +426,8 @@ func TestDecideRouteExhaustedIsUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decide: %v", err)
 	}
-	if d.Verdict != VerdictUnavailable || !d.Routed {
-		t.Fatalf("Decide = %+v, want a routed unavailable", d)
+	if d.Verdict != VerdictUnavailable || !d.Routed || d.Why != "no peer could approve consent: you@desktop locked" {
+		t.Fatalf("Decide = %+v, want a routed unavailable naming the locked peer", d)
 	}
 }
 
