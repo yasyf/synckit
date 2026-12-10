@@ -45,8 +45,8 @@ jobs:
               [ "$head_tree" = "$tree" ] || continue
               run_ids="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=success&per_page=20" --jq '.workflow_runs[].id')" || continue
               for run_id in $run_ids; do
-                passed="$(gh api "repos/$REPO/actions/runs/$run_id/jobs" --jq '[.jobs[] | select((.name == "registration-linux" or .name == "lint" or .name == "vuln") and .conclusion == "success")] | length')" || continue
-                if [ "${passed:-0}" -ge 3 ]; then
+                passed="$(gh api "repos/$REPO/actions/runs/$run_id/jobs" --jq '[.jobs[] | select(.name == "checks" and .conclusion == "success")] | length')" || continue
+                if [ "${passed:-0}" -gt 0 ]; then
                   echo "$SHA has the tree of PR head $head, whose CI passed; skipping the rerun"
                   run=false
                   break 2
@@ -108,7 +108,7 @@ jobs:
       - name: Build
         run: go build ./...
 
-  registration-linux:
+  checks:
     needs: gate
     if: >-
       ${{
@@ -121,68 +121,36 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: Vet the portable registration API
-        run: go vet ./registration
-      - name: Test the portable registration API
-        run: go test -race ./registration
-
-  lint:
-    needs: gate
-    if: >-
-      ${{
-        !cancelled() && (
-          (github.event_name == 'push' && needs.gate.outputs.run != 'false') ||
-          (github.event_name == 'pull_request' && github.event.action != 'labeled') ||
-          github.event_name == 'workflow_dispatch'
-        )
-      }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      GOOS: darwin
-      GOARCH: arm64
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - id: checkout
+        uses: actions/checkout@v7
+      - id: setup-go
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
           check-latest: true
       - name: Verify release workflow
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: bash .github/scripts/verify-release-workflow.sh
+      - name: Vet the portable registration API
+        if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
+        run: go vet ./registration
+      - name: Test the portable registration API
+        if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
+        run: go test -race ./registration
       - name: golangci-lint
+        if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
         uses: golangci/golangci-lint-action@v9
+        env:
+          GOOS: darwin
+          GOARCH: arm64
         with:
           version: latest
-
-  vuln:
-    needs: gate
-    if: >-
-      ${{
-        !cancelled() && (
-          (github.event_name == 'push' && needs.gate.outputs.run != 'false') ||
-          (github.event_name == 'pull_request' && github.event.action != 'labeled') ||
-          github.event_name == 'workflow_dispatch'
-        )
-      }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      GOOS: darwin
-      GOARCH: arm64
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-          check-latest: true
       - name: govulncheck
+        if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
+        env:
+          GOOS: darwin
+          GOARCH: arm64
         run: |
           GOOS= GOARCH= go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
