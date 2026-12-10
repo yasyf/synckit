@@ -74,7 +74,7 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           run=true
-          if passed="$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=test&status=completed&per_page=100" --jq '[.check_runs[] | select(.conclusion == "success")] | length')" &&
+          if passed="$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=test&status=completed&filter=all&per_page=100" --jq '[.check_runs[] | select(.conclusion == "success")] | length')" &&
             [ "${passed:-0}" -gt 0 ]; then
             echo "$SHA already has a successful test check run; skipping"
             run=false
