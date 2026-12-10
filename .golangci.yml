@@ -20,6 +20,12 @@ linters:
     - revive
     - staticcheck
     - unused
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+        text: G302
 
 formatters:
   enable:
