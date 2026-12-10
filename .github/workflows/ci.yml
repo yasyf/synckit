@@ -5,20 +5,21 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: "23 10 * * *"
+  workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.action == 'labeled' && format('label-{0}-{1}', github.event.label.name, github.ref) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  # On a push to main, decide what is left to grade. run=false: a merged PR
-  # whose head has this exact tree passed CI, so the jobs PR CI also runs are
-  # skipped. macos=false: every file the push changed is a doc or guide file,
-  # so the macOS legs (which PR CI never runs) are skipped too. Any lookup that
-  # fails falls through to running everything.
+  # On a push to main, skip the rerun when a merged PR with this exact tree
+  # already passed CI. Any lookup failure falls through to running the suite.
   gate:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -29,14 +30,12 @@ jobs:
       pull-requests: read
     outputs:
       run: ${{ steps.check.outputs.run }}
-      macos: ${{ steps.check.outputs.macos }}
     steps:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
-          BEFORE: ${{ github.event.before }}
         run: |
           run=true
           if tree="$(gh api "repos/$REPO/git/commits/$SHA" --jq .tree.sha)" &&
@@ -44,37 +43,57 @@ jobs:
             for head in $heads; do
               head_tree="$(gh api "repos/$REPO/git/commits/$head" --jq .tree.sha)" || continue
               [ "$head_tree" = "$tree" ] || continue
-              passed="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=success&per_page=1" --jq .total_count)" || continue
-              if [ "${passed:-0}" -gt 0 ]; then
-                echo "$SHA has the tree of PR head $head, whose CI passed; skipping the rerun"
-                run=false
-                break
-              fi
+              run_ids="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=success&per_page=20" --jq '.workflow_runs[].id')" || continue
+              for run_id in $run_ids; do
+                passed="$(gh api "repos/$REPO/actions/runs/$run_id/jobs" --jq '[.jobs[] | select(.name == "checks" and .conclusion == "success")] | length')" || continue
+                if [ "${passed:-0}" -gt 0 ]; then
+                  echo "$SHA has the tree of PR head $head, whose CI passed; skipping the rerun"
+                  run=false
+                  break 2
+                fi
+              done
             done
           fi
           [ "$run" = false ] || echo "$SHA has no passing PR run at its tree; running the suite"
-          macos=true
-          if [ -n "${BEFORE//0/}" ] &&
-            files="$(gh api "repos/$REPO/compare/$BEFORE...$SHA" --jq 'if (.files | length) >= 300 then error("too many files") else .files[] | .filename, (.previous_filename // empty) end')" &&
-            [ -n "$files" ]; then
-            macos=false
-            while IFS= read -r file; do
-              case "$file" in
-                AGENTS.md | CLAUDE.md | README.md | */AGENTS.md | */CLAUDE.md | .claude/* | docs/* | great-docs.yml | \
-                  .github/workflows/guides.yml | .github/workflows/docs.yml | .github/workflows/cc-notes.yml) ;;
-                *) macos=true; echo "$file changed; running the macOS legs"; break ;;
-              esac
-            done <<<"$files"
-          fi
-          [ "$macos" = true ] || echo "$BEFORE..$SHA changes only docs and guide files; skipping the macOS legs"
           echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+
+  due:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          run=true
+          if passed="$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=test&status=completed&filter=all&per_page=100" --jq '[.check_runs[] | select(.conclusion == "success")] | length')" &&
+            [ "${passed:-0}" -gt 0 ]; then
+            echo "$SHA already has a successful test check run; skipping"
+            run=false
+          fi
+          [ "$run" = false ] || echo "$SHA has no successful test check run; running"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
   test:
-    needs: gate
-    if: ${{ github.event_name != 'pull_request' && !cancelled() && needs.gate.outputs.macos != 'false' }}
+    needs: due
+    if: >-
+      ${{
+        !cancelled() && (
+          (github.event_name == 'schedule' && needs.due.outputs.run != 'false') ||
+          (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos') && (github.event.action != 'labeled' || github.event.label.name == 'macos')) ||
+          (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+        )
+      }}
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
@@ -82,8 +101,6 @@ jobs:
           go-version-file: go.mod
           cache: true
           check-latest: true
-      - name: Verify release workflow
-        run: bash .github/scripts/verify-release-workflow.sh
       - name: Vet
         run: go vet ./...
       - name: Test (race)
@@ -91,58 +108,49 @@ jobs:
       - name: Build
         run: go build ./...
 
-  registration-linux:
+  checks:
     needs: gate
-    if: ${{ !cancelled() && needs.gate.outputs.run != 'false' }}
+    if: >-
+      ${{
+        !cancelled() && (
+          (github.event_name == 'push' && needs.gate.outputs.run != 'false') ||
+          (github.event_name == 'pull_request' && github.event.action != 'labeled') ||
+          github.event_name == 'workflow_dispatch'
+        )
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - id: checkout
+        uses: actions/checkout@v7
+      - id: setup-go
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
+          check-latest: true
+      - name: Verify release workflow
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: bash .github/scripts/verify-release-workflow.sh
       - name: Vet the portable registration API
+        if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
         run: go vet ./registration
       - name: Test the portable registration API
+        if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
         run: go test -race ./registration
-
-  lint:
-    needs: gate
-    if: ${{ !cancelled() && needs.gate.outputs.run != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      GOOS: darwin
-      GOARCH: arm64
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-          check-latest: true
       - name: golangci-lint
+        if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
         uses: golangci/golangci-lint-action@v9
+        env:
+          GOOS: darwin
+          GOARCH: arm64
         with:
           version: latest
-
-  vuln:
-    needs: gate
-    if: ${{ !cancelled() && needs.gate.outputs.run != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      GOOS: darwin
-      GOARCH: arm64
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: true
-          check-latest: true
       - name: govulncheck
+        if: ${{ !cancelled() && steps.setup-go.outcome == 'success' }}
+        env:
+          GOOS: darwin
+          GOARCH: arm64
         run: |
           GOOS= GOARCH= go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
